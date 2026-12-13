@@ -374,6 +374,8 @@ describe('merge train cycle, real git (BOB-201)', () => {
     expect(hookRuns()).toBe(0);
     expect(og('rev-parse', 'main')).toBe(mainBefore);
     expect(og('for-each-ref', '--format=%(refname)', 'refs/heads/train')).toBe('');
+    // no local branch either: the runner works detached, the repo's refs are shared with lanes
+    expect(g(repo, 'for-each-ref', '--format=%(refname)', 'refs/heads/train')).toBe('');
     expect(calls.filter(c => /^(gh|heroku|docker)/.test(c))).toEqual([]);
     expect(inboxLines()).toEqual([]);
     expect(readTrainQueue(root, 'api')).toHaveLength(3);
