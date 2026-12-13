@@ -7,6 +7,27 @@ All notable changes to Bobby are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
+- **Merge train for a repo's ship queue (BOB-201, RF-3682 fix 1).** Lanes run
+  `bobby conductor ship enqueue <repo> <branch> --ticket <ID> (--held-by <flag> | --not-held)`
+  and take their next ticket: no lock, no push, no suite (every worktree of the repo shares its
+  branches; the train merges the recorded commit). `bobby conductor ship train <repo>` runs one
+  cycle: it merges the queue onto `origin/<base>` in the runner's own worktree (a conflict or a
+  duplicate migration version goes back to the lane with the file names), pushes the combined
+  head once so the repo's pre-push hook is the single full suite, then merges through a PR and
+  auto-promotes only when no `hold_paths` changed and every commit on base is a train merge of
+  flag-held entries; otherwise the Conductor gets the reasons. A red gate is triaged with
+  targeted reruns of the failing files (main alone, each entry alone, combined) and only the
+  culprit is returned; main red, or the same flaky or infra red twice, parks the train until
+  `--unpark`. A full suite already running anywhere on the host makes a live cycle wait. One
+  line per cycle goes to `<log_dir>/cycles.log`. `ship queue <repo>` shows the queue; `ship
+  train <repo> --print-plist` prints the launchd job. Configured per repo under the optional
+  `ship_train:` section of `conductor.yml` (every key required; `mode: dry-run | live`). In
+  dry-run a cycle merges locally and logs what would ride, and pushes, suites, messages and
+  changes nothing. While a repo's train is `live`, `ship claim <repo>` is refused with the
+  enqueue command.
+- **The ship lock belongs to the lane (BOB-201).** A session of the holder's lane (its name
+  without the trailing number, so `rf-1 lane A 6` after `rf-1 lane A 5`) takes over a stale
+  holder on `ship claim` and may `ship release` without `--force`. A live holder still refuses.
 - **`conductor reap --worktrees` treats scratch folders as clean, and can run on a timer
   (BOB-193).** Changes confined to the folders in the new required key
   `reaper.worktree_scratch_paths` (init writes `coverage/`, `tmp/`, `log/`) no longer keep a

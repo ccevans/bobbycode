@@ -119,6 +119,32 @@ describe('conductor ship lane', () => {
       expect(fs.readFileSync(shipLaneFile(root, 'api'), 'utf8')).toBe(before);
     });
 
+    test('a later session of the same lane takes over a stale holder and keeps since (BOB-201)', () => {
+      agents = [bg('aaaa1111', 'rf-1 lane A 5', 'working'), bg('bbbb2222', 'lane b', 'working')];
+      claim('api', 'rf-1 lane A 5', { now: NOW - 60_000 });
+      agents = [bg('aaaa1111', 'rf-1 lane A 5', 'done'), bg('dddd4444', 'rf-1 lane A 6', 'working'), bg('bbbb2222', 'lane b', 'working')];
+      const out = claim('api', 'rf-1 lane A 6');
+      expect(out).toMatchObject({ reclaimed: false, since: new Date(NOW - 60_000).toISOString(), took_over: { holder_session_id: sid('aaaa1111'), holder_name: 'rf-1 lane A 5' } });
+      expect(readShipLane(root, 'api').holder_session_id).toBe(sid('dddd4444'));
+      expect(renderClaim(out)).toMatch(/took over from rf-1 lane A 5 .*same lane/);
+    });
+
+    test('a live holder of the same lane still refuses; another lane cannot take over a stale holder', () => {
+      agents = [bg('aaaa1111', 'rf-1 lane A 5', 'working'), bg('dddd4444', 'rf-1 lane A 6', 'working'), bg('bbbb2222', 'lane b', 'working')];
+      claim('api', 'rf-1 lane A 5');
+      expect(() => claim('api', 'rf-1 lane A 6')).toThrow(/held by rf-1 lane A 5.*working/);
+      agents = agents.map(a => (a.id === 'aaaa1111' ? { ...a, state: 'done', pid: undefined } : a));
+      expect(() => claim('api', 'lane b')).toThrow(/stale lock held by rf-1 lane A 5/);
+    });
+
+    test('a claim is refused when the repo ships through a live merge train', () => {
+      config = { ...config, ship_train: { api: { mode: 'live' } } };
+      expect(() => claim('api', 'lane a')).toThrow(/ships through the merge train.*ship enqueue api <branch> --ticket <ID>/);
+      expect(fs.existsSync(shipLaneFile(root, 'api'))).toBe(false);
+      config = { ...config, ship_train: { api: { mode: 'dry-run' } } };
+      expect(claim('api', 'lane a').holder.name).toBe('lane a');
+    });
+
     test('after a forced release the next claim works, and the lane file is overwritten, never deleted', () => {
       claim('api', 'lane a');
       agents = agents.filter(a => a.id !== 'aaaa1111');
@@ -179,6 +205,12 @@ describe('conductor ship lane', () => {
     test('a non-holder is refused and the lock is unchanged', () => {
       expect(() => release('api', 'lane b')).toThrow(/held by lane a.*not by lane b.*--force/);
       expect(readShipLane(root, 'api').holder_session_id).toBe(sid('aaaa1111'));
+    });
+
+    test('a later session of the holder\'s lane may release without --force', () => {
+      agents = [...agents, bg('eeee5555', 'lane a 2', 'working')];
+      expect(release('api', 'lane a 2').kind).toBe('released');
+      expect(readShipLane(root, 'api')).toMatchObject({ holder_session_id: null, released_by: 'lane a 2' });
     });
 
     test('--force succeeds and reports what it overrode, live or stale', () => {

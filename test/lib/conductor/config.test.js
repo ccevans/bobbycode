@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import { findStudioRoot, loadConductorConfig, initConductorConfig, conductorFilePath } from '../../../lib/conductor/config.js';
+import { findStudioRoot, loadConductorConfig, initConductorConfig, conductorFilePath, loadShipTrain } from '../../../lib/conductor/config.js';
 import { makeStudio, writeConductorYml, validYml } from './helpers.js';
 
 describe('conductor config', () => {
@@ -184,5 +184,66 @@ describe('conductor config', () => {
     } finally {
       fs.rmSync(outside, { recursive: true, force: true });
     }
+  });
+});
+
+describe('conductor config: ship_train (BOB-201)', () => {
+  let root;
+  let hookDir;
+  beforeEach(() => { ({ root, hookDir } = makeStudio()); });
+  afterEach(() => { fs.rmSync(root, { recursive: true, force: true }); });
+
+  const train = {
+    mode: 'dry-run',
+    project: 'alpha',
+    repo_dir: '/r/api',
+    worktree: '/w/train-api',
+    base: 'main',
+    promote_branch: 'env/production',
+    heroku_app: 'api-prod',
+    gate_timeout_seconds: 3600,
+    interval_minutes: 5,
+    log_dir: '/l/train',
+    conductor_lane: 'Conductor',
+    hold_paths: ['^db/migrate/', '_mailer/'],
+  };
+  const yml = (t) => `${validYml(hookDir, ['alpha'])}ship_train:\n  api:\n${Object.entries(t).map(([k, v]) => `    ${k}: ${JSON.stringify(v)}`).join('\n')}\n`;
+
+  test('absent: the config has no ship_train key and loadShipTrain names the missing repo', () => {
+    writeConductorYml(root, validYml(hookDir, ['alpha']));
+    const config = loadConductorConfig(root);
+    expect('ship_train' in config).toBe(false);
+    expect(() => loadShipTrain(config, 'api')).toThrow(/no ship_train\.api section.*Trains: \(none\)/);
+  });
+
+  test('a full entry loads exactly what it says', () => {
+    writeConductorYml(root, yml(train));
+    const config = loadConductorConfig(root);
+    expect(config.ship_train).toEqual({ api: train });
+    expect(loadShipTrain(config, 'api')).toEqual({ repo: 'api', ...train });
+    expect(() => loadShipTrain(config, 'ui')).toThrow(/Trains: api/);
+  });
+
+  test.each([
+    ['mode', { mode: undefined }, /ship_train\.api\.mode" is missing/],
+    ['mode', { mode: 'go' }, /ship_train\.api\.mode" must be one of dry-run, live/],
+    ['project', { project: 'nope' }, /ship_train\.api\.project" must be one of the conductor projects/],
+    ['repo_dir', { repo_dir: 'rel/path' }, /ship_train\.api\.repo_dir" must be an absolute path/],
+    ['base', { base: 'a..b' }, /ship_train\.api\.base" must be a branch name/],
+    ['gate_timeout_seconds', { gate_timeout_seconds: 0 }, /gate_timeout_seconds" must be a positive integer/],
+    ['interval_minutes', { interval_minutes: undefined }, /interval_minutes" is missing/],
+    ['hold_paths', { hold_paths: undefined }, /hold_paths" is missing/],
+    ['hold_paths', { hold_paths: ['(['] }, /hold_paths" has an invalid regular expression/],
+    ['conductor_lane', { conductor_lane: '' }, /conductor_lane" must be a non-empty string/],
+  ])('bad %s is an error naming the key', (_k, change, re) => {
+    const t = { ...train, ...change };
+    for (const key of Object.keys(change)) if (change[key] === undefined) delete t[key];
+    writeConductorYml(root, yml(t));
+    expect(() => loadConductorConfig(root)).toThrow(re);
+  });
+
+  test('an empty hold_paths list is valid (holds nothing)', () => {
+    writeConductorYml(root, yml({ ...train, hold_paths: [] }));
+    expect(loadConductorConfig(root).ship_train.api.hold_paths).toEqual([]);
   });
 });
