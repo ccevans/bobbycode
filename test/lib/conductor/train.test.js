@@ -86,10 +86,10 @@ describe('merge train: pure parts (BOB-201)', () => {
   test('cycleLine is one line with every field', () => {
     const line = cycleLine({
       at: '2026-12-13T15:00:00.000Z', cycle: 3, mode: 'live', base: 'a'.repeat(40), head: 'b'.repeat(40),
-      rode: [{ ticket: 'RF-1', sha: 'c'.repeat(40) }], returned: [{ entry: { ticket: 'RF-2' }, reason: 'conflict' }],
+      rode: [{ ticket: 'RF-1', sha: 'c'.repeat(40) }], returned: [{ entry: { ticket: 'RF-2' }, reason: 'conflict', files: ['a.rb', 'b.rb', 'c.rb', 'd.rb'] }],
       suiteSeconds: 812, result: 'green', pr: 'https://x/pull/7', promote: 'auto(#8 v901)', note: null,
     });
-    expect(line).toBe('2026-12-13T15:00:00.000Z cycle=3 mode=live base=aaaaaaaaa head=bbbbbbbbb rode=RF-1@ccccccccc returned=RF-2(conflict) suite=812s result=green pr=https://x/pull/7 promote=auto(#8 v901)');
+    expect(line).toBe('2026-12-13T15:00:00.000Z cycle=3 mode=live base=aaaaaaaaa head=bbbbbbbbb rode=RF-1@ccccccccc returned=RF-2(conflict:a.rb;b.rb;c.rb;+1) suite=812s result=green pr=https://x/pull/7 promote=auto(#8 v901)');
     expect(line).not.toMatch(/\n/);
   });
 });
@@ -289,7 +289,7 @@ describe('merge train cycle, real git (BOB-201)', () => {
     expect(r.status).toBe('dry-run');
     expect(r.rode.map(e => e.ticket)).toEqual(['AL-001', 'AL-002']);
     expect(r.returned).toEqual([expect.objectContaining({ reason: 'conflict', files: ['README'] })]);
-    expect(r.line).toMatch(/cycle=1 mode=dry-run .*rode=AL-001@\w+,AL-002@\w+ returned=AL-003\(conflict\) suite=- result=dry-run promote=would-hold\(not flag-held: AL-002\) note=".*would wait now: full suite running \(pid 9\)"/);
+    expect(r.line).toMatch(/cycle=1 mode=dry-run .*rode=AL-001@\w+,AL-002@\w+ returned=AL-003\(conflict:README\) suite=- result=dry-run promote=would-hold\(not flag-held: AL-002\) note=".*would wait now: full suite running \(pid 9\)"/);
     expect(fs.readFileSync(path.join(logDir, 'cycles.log'), 'utf8')).toBe(`${r.line}\n`);
     // nothing outward
     expect(hookRuns()).toBe(0);
