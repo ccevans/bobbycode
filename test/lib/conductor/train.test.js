@@ -2,12 +2,12 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { execFileSync } from 'child_process';
-import { createTicket, moveTicket, findTicket } from '../../../lib/tickets.js';
+import { createTicket, moveTicket, findTicket, updateTicket } from '../../../lib/tickets.js';
 import { run as realRun } from '../../../lib/conductor/exec.js';
 import { readTrainQueue, writeTrainQueue } from '../../../lib/conductor/train-queue.js';
 import {
   parseGateLog, fullSuitePid, promoteVerdict, githubSlug, laneSession, acquireRunnerLock, cycleLine,
-  runTrainCycle, defaultSpawnLogged, readTrainState, writeTrainState, unparkTrain, trainView, renderTrainView,
+  runTrainCycle, defaultSpawnLogged, readTrainState, writeTrainState, unparkTrain, trainView, renderTrainView, processStart,
 } from '../../../lib/conductor/train.js';
 import { inboxDir } from '../../../lib/conductor/inbox.js';
 import { makeStudio } from './helpers.js';
@@ -42,6 +42,16 @@ describe('merge train: pure parts (BOB-201)', () => {
     expect(fullSuitePid(ps(['  12 /bin/zsh', '  40 docker compose -f /w/docker-compose.yml exec -T -e RAILS_ENV=test web bundle exec rspec spec/a_spec.rb']))).toBeNull();
     expect(fullSuitePid(ps(['  41 docker compose -f /w/x.yml exec -T -e RAILS_ENV=test -e RSPEC_STALL_TIMEOUT=600 web timeout --kill-after=15 3600 bundle exec parallel_rspec -n 6 spec']))).toBe(41);
     expect(fullSuitePid(ps(['  42 docker compose -f /w/x.yml exec -T -e RAILS_ENV=test web bundle exec rspec']))).toBe(42);
+  });
+
+  test('fullSuitePid counts only the docker exec argv shape, not a process that mentions the word (review S5)', () => {
+    const ps = (lines) => () => lines.join('\n');
+    expect(fullSuitePid(ps([
+      '  50 grep parallel_rspec /tmp/x.log', '  51 tail -f log/parallel_rspec.log',
+      '  52 claude --print run the full suite with bundle exec parallel_rspec -n 6 spec',
+      '  53 /usr/local/bin/docker compose -f /w/x.yml exec -T web bundle exec rspec spec/a_spec.rb',
+    ]))).toBeNull();
+    expect(fullSuitePid(ps(['  54 /usr/local/bin/docker compose -f /w/x.yml exec -T -e RAILS_ENV=test web timeout 3600 bundle exec parallel_rspec -n 6 spec']))).toBe(54);
   });
 
   test('promoteVerdict: auto only with no hold path, only train commits, every entry flag-held', () => {
@@ -83,6 +93,38 @@ describe('merge train: pure parts (BOB-201)', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  test('runner lock: a reused pid (same pid, other start time) is stale; a takeover in progress means busy (review S4)', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bobby-train-lock-'));
+    const file = path.join(dir, 'runner.lock');
+    // This process is alive, but it is not the process that took the lock.
+    fs.writeFileSync(file, JSON.stringify({ pid: process.pid, started: 'Mon Jan  1 00:00:00 1990', at: 'x' }));
+    const b = acquireRunnerLock(dir);
+    expect(b.tookOverFrom).toBe(process.pid);
+    // Now held by this very process with its real start time: live, so busy.
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).started).toBe(processStart(process.pid));
+    expect(acquireRunnerLock(dir, { pid: 400 })).toBeNull();
+    b.release();
+    expect(fs.existsSync(file)).toBe(false);
+    // A dead holder while another runner holds the takeover mutex: busy, lock untouched.
+    fs.writeFileSync(file, JSON.stringify({ pid: 999999, started: 'x', at: 'x' }));
+    fs.mkdirSync(`${file}.takeover`);
+    expect(acquireRunnerLock(dir, { pid: 500, alive: () => false })).toBeNull();
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).pid).toBe(999999);
+    // A mutex left by a crash is cleared after a minute; the next try takes over.
+    expect(acquireRunnerLock(dir, { pid: 500, alive: () => false, nowMs: Date.now() + 120_000 })).toBeNull();
+    expect(acquireRunnerLock(dir, { pid: 500, alive: () => false }).tookOverFrom).toBe(999999);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test('readTrainState refuses a state file that would silently un-park', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bobby-train-state-'));
+    fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ cycle: 3 }));
+    expect(() => readTrainState(dir)).toThrow(/"parked" must be null or/);
+    fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ cycle: 3, parked: true, streak: null }));
+    expect(() => readTrainState(dir)).toThrow(/"parked" must be null or/);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   test('cycleLine is one line with every field', () => {
     const line = cycleLine({
       at: '2026-12-13T15:00:00.000Z', cycle: 3, mode: 'live', base: 'a'.repeat(40), head: 'b'.repeat(40),
@@ -113,6 +155,8 @@ describe('merge train cycle, real git (BOB-201)', () => {
   let calls;
   let prs;
   let heroku;
+  let ghFail;
+  let inject;
 
   const g = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, ...IDENT } }).trim();
   const IDENT = { GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@x', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@x' };
@@ -127,6 +171,11 @@ describe('merge train cycle, real git (BOB-201)', () => {
 
   const run = (cmd, args) => {
     calls.push([cmd, ...args].join(' '));
+    if (cmd === 'gh' && ghFail[args.slice(0, 3).join(' ')]) {
+      const f = ghFail[args.slice(0, 3).join(' ')];
+      if (typeof f === 'function') f(args);
+      else throw new Error(f);
+    }
     if (cmd === 'git') return realRun('git', args);
     if (cmd === 'claude') return JSON.stringify(agents);
     if (cmd === 'ps') return psOut;
@@ -138,7 +187,29 @@ describe('merge train cycle, real git (BOB-201)', () => {
     }
     if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'merge') {
       const pr = prs[Number(args[2].split('/').pop()) - 1];
+      const match = args.indexOf('--match-head-commit');
+      if (match >= 0 && og('rev-parse', pr.head) !== args[match + 1]) throw new Error('Head branch was modified');
       ghMerge(pr.base, pr.head);
+      pr.state = 'MERGED';
+      return '';
+    }
+    if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'view') return JSON.stringify({ state: prs[Number(args[2].split('/').pop()) - 1].state || 'OPEN' });
+    if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'close') {
+      prs[Number(args[2].split('/').pop()) - 1].state = 'CLOSED';
+      return '';
+    }
+    // GitHub's ref update with force=false: a fast-forward or a 422; a PR whose head lands is merged.
+    if (cmd === 'gh' && args[0] === 'api' && args[1] === '-X' && args[2] === 'PATCH') {
+      const ref = args[3].replace(/^repos\/acme\/api\/git\//, '');
+      const sha = args[args.indexOf('-f') + 1].replace(/^sha=/, '');
+      try {
+        og('merge-base', '--is-ancestor', ref, sha);
+      } catch {
+        throw new Error('gh: Update is not a fast forward (HTTP 422)');
+      }
+      og('update-ref', ref, sha);
+      for (const pr of prs) if (!pr.state && og('rev-parse', pr.head) === sha) pr.state = 'MERGED';
+      if (inject.afterMerge) inject.afterMerge();
       return '';
     }
     if (cmd === 'gh' && args[0] === 'api' && args[1] === '-X' && args[2] === 'DELETE') {
@@ -155,7 +226,13 @@ describe('merge train cycle, real git (BOB-201)', () => {
   // docker: stack up and db prepare pass; a targeted rspec fails when the checkout has bad_rspec.txt.
   const spawnLogged = (cmd, args, opts) => {
     calls.push([cmd, ...args].join(' '));
-    if (cmd === 'git') return defaultSpawnLogged(cmd, args, { ...opts, env: { ...opts.env, ...IDENT, HOOK_TMP: tmp, HOOK_ORIGIN: origin } });
+    if (cmd === 'git') {
+      const r = defaultSpawnLogged(cmd, args, { ...opts, env: { ...opts.env, ...IDENT, HOOK_TMP: tmp, HOOK_ORIGIN: origin } });
+      if (inject.afterGate) inject.afterGate();
+      return r;
+    }
+    if (cmd === 'docker' && args.includes('db:test:prepare') && inject.prepFail) return { code: 1, seconds: 1 };
+    if (cmd === 'docker' && args.includes('up') && inject.onUp) { inject.onUp(); return { code: 0, seconds: 1 }; }
     if (cmd === 'docker' && args.includes('rspec')) {
       const both = fs.existsSync(path.join(wt, 'pair_a.txt')) && fs.existsSync(path.join(wt, 'pair_b.txt'));
       return { code: fs.existsSync(path.join(wt, 'bad_rspec.txt')) || both ? 1 : 0, seconds: 1 };
@@ -259,6 +336,8 @@ describe('merge train cycle, real git (BOB-201)', () => {
     calls = [];
     prs = [];
     heroku = (sha) => [{ version: 901, status: 'succeeded', description: `Deploy ${sha.slice(0, 8)}` }];
+    ghFail = {};
+    inject = {};
   });
   afterEach(() => {
     fs.rmSync(root, { recursive: true, force: true });
@@ -442,5 +521,183 @@ describe('merge train cycle, real git (BOB-201)', () => {
     expect(readTrainQueue(root, 'api')).toEqual([]);
     const v = trainView({ studioRoot: root, config, repo: 'api' });
     expect(renderTrainView(v)).toMatch(/api merge train: mode live, running, last cycle 1\.\nQueue: empty\.\nRecent cycles:\n {2}.*returned=AL-001\(already on main\)/);
+  });
+  // ---- review fixes (BOB-201 review B1-B3, S1-S3, S5-S7) ----
+
+  test('B1: a file renamed out of a hold path, or a non-ASCII hold-path file, still holds the promote', () => {
+    setMode('dry-run');
+    ['mv', 'cafe'].forEach(ticket);
+    g(repo, 'checkout', '-q', '-b', 'feature/mv', 'main');
+    fs.mkdirSync(path.join(repo, 'lib'));
+    g(repo, 'mv', 'db/migrate/20260101000000_base.rb', 'lib/base.rb');
+    g(repo, 'commit', '-q', '-m', 'move it');
+    const mv = g(repo, 'rev-parse', 'HEAD');
+    g(repo, 'checkout', '-q', 'main');
+    queue([['AL-001', 'feature/mv', mv, 'f1']]);
+    expect(cycle().promote).toMatch(/would-hold\(hold paths: db\/migrate\/20260101000000_base\.rb\)/);
+    queue([['AL-002', 'feature/cafe', branch('feature/cafe', { 'db/migrate/20261213000002_café.rb': '#' }), 'f2']]);
+    expect(cycle().promote).toMatch(/would-hold\(hold paths: db\/migrate\/20261213000002_café\.rb\)/);
+  });
+
+  test('B2: the merge step throws after a green gate: parked with a line, PR closed, branch deleted, the cycle number is never reused', () => {
+    ticket('one');
+    queue([['AL-001', 'feature/one', branch('feature/one', { 'one.txt': '1' }), 'f1', 'al-001 lane']]);
+    const mainBefore = og('rev-parse', 'main');
+    ghFail['api -X PATCH'] = 'gh: HTTP 502 Bad Gateway';
+    const r = cycle();
+    expect(r.status).toBe('error');
+    expect(r.line).toMatch(/cycle=1 .*result=error pr=https:\/\/github.com\/acme\/api\/pull\/1 .*note="green suite, merge step failed: gh: HTTP 502 Bad Gateway"/);
+    expect(og('rev-parse', 'main')).toBe(mainBefore);
+    expect(prs[0].state).toBe('CLOSED');
+    expect(og('for-each-ref', '--format=%(refname)', 'refs/heads/train')).toBe('');
+    expect(readTrainState(logDir)).toMatchObject({ cycle: 1, parked: { reason: expect.stringMatching(/green suite but the merge step failed/) } });
+    expect(inboxLines().some(m => m.to === sid('cccc3333') && /train parked/.test(m.text))).toBe(true);
+    expect(cycle().status).toBe('parked');
+    expect(hookRuns()).toBe(1);
+    // The Conductor unparks: the next run is cycle 2 on train/api/2, a fresh branch name.
+    delete ghFail['api -X PATCH'];
+    unparkTrain({ config, repo: 'api' });
+    const next = cycle();
+    expect(next).toMatchObject({ status: 'green', cycle: 2 });
+    expect(prs[1].head).toBe('train/api/2');
+  });
+
+  test('B2: a merge call that throws after GitHub applied it carries on as merged', () => {
+    ticket('one');
+    queue([['AL-001', 'feature/one', branch('feature/one', { 'one.txt': '1' }), 'f1']]);
+    inject.afterMerge = () => { throw new Error('gh: read timeout'); };
+    const r = cycle();
+    expect(r.status).toBe('green');
+    expect(og('show', 'main:one.txt')).toBe('1');
+    expect(readTrainState(logDir).parked).toBeNull();
+    expect(stage('AL-001')).toBe('done');
+  });
+
+  test('B2: db:test:prepare failing in red triage parks instead of re-running the suite every cycle', () => {
+    ticket('one');
+    queue([['AL-001', 'feature/one', branch('feature/one', { 'one.txt': '1' }), 'f1']]);
+    fs.writeFileSync(path.join(tmp, 'hook-fail'), '');
+    inject.prepFail = true;
+    const r = cycle();
+    expect(r).toMatchObject({ status: 'error', note: expect.stringMatching(/red triage failed: db:test:prepare failed/) });
+    expect(readTrainState(logDir).parked.reason).toMatch(/red triage failed/);
+    expect(cycle().status).toBe('parked');
+    expect(hookRuns()).toBe(1);
+  });
+
+  test('B3: a step failing after the merge still logs the cycle, records the merge, parks and tells the Conductor; no promote', () => {
+    ticket('one');
+    queue([['AL-001', 'feature/one', branch('feature/one', { 'one.txt': '1' }), 'f1', 'al-001 lane']]);
+    const dir = findTicket(ticketsDir(), 'AL-001').path;
+    inject.afterMerge = () => fs.renameSync(dir, path.join(path.dirname(dir), 'gone'));
+    const r = cycle();
+    expect(r.status).toBe('green');
+    expect(og('show', 'main:one.txt')).toBe('1');
+    expect(r.line).toMatch(/result=green .*promote=held\(post-merge failure\) note="comment AL-001: Ticket AL-001 not found"/);
+    expect(fs.readFileSync(path.join(logDir, 'merged.jsonl'), 'utf8')).toMatch(/"merge_sha"/);
+    expect(readTrainQueue(root, 'api')).toEqual([]);
+    expect(prs).toHaveLength(1);
+    expect(readTrainState(logDir).parked.reason).toMatch(/cycle 1 merged .* then a bookkeeping step failed/);
+    expect(inboxLines().some(m => m.to === sid('cccc3333') && /train parked/.test(m.text))).toBe(true);
+  });
+
+  test('B3: a promote that throws (bad heroku output) parks with the line written', () => {
+    ticket('one');
+    queue([['AL-001', 'feature/one', branch('feature/one', { 'one.txt': '1' }), 'f1']]);
+    heroku = () => 'not json';
+    const r = cycle();
+    expect(r.status).toBe('green');
+    expect(r.promote).toMatch(/^failed\(threw: /);
+    expect(readTrainState(logDir).parked.reason).toMatch(/^promote https:\/\/github.com\/acme\/api\/pull\/2 threw/);
+    expect(stage('AL-001')).toBe('shipping');
+  });
+
+  test('S1: an unknown commit or a merge git refuses goes back to its lane; the rest ride', () => {
+    setMode('live');
+    ['gone', 'orphan', 'one'].forEach(ticket);
+    g(repo, 'checkout', '-q', '--orphan', 'feature/orphan');
+    g(repo, 'rm', '-rfq', '.');
+    fs.writeFileSync(path.join(repo, 'other.txt'), 'x');
+    g(repo, 'add', '-A');
+    g(repo, 'commit', '-q', '-m', 'unrelated');
+    const orphan = g(repo, 'rev-parse', 'HEAD');
+    g(repo, 'checkout', '-q', '-f', 'main');
+    const one = branch('feature/one', { 'one.txt': '1' });
+    queue([['AL-001', 'feature/gone', 'd'.repeat(40), 'f1'], ['AL-002', 'feature/orphan', orphan, 'f2'], ['AL-003', 'feature/one', one, 'f3']]);
+    const r = cycle();
+    expect(r.status).toBe('green');
+    expect(r.rode.map(e => e.ticket)).toEqual(['AL-003']);
+    expect(r.returned.map(x => [x.entry.ticket, x.reason])).toEqual([['AL-001', 'merge failed'], ['AL-002', 'merge failed']]);
+    expect(r.returned[1].files[0]).toMatch(/unrelated histories/);
+    expect(readTrainQueue(root, 'api')).toEqual([]);
+  });
+
+  test('S2: a ticket blocked before the cycle leaves the train; one dequeued during the suite stops the merge', () => {
+    ['one', 'two'].forEach(ticket);
+    const one = branch('feature/one', { 'one.txt': '1' });
+    const two = branch('feature/two', { 'two.txt': '2' });
+    updateTicket(ticketsDir(), 'AL-002', { blocked: true, blocked_reason: 'regression' });
+    queue([['AL-001', 'feature/one', one, 'f1'], ['AL-002', 'feature/two', two, 'f2']]);
+    const mainBefore = og('rev-parse', 'main');
+    inject.afterGate = () => writeTrainQueue(root, 'api', []);
+    const r = cycle();
+    expect(r.returned).toEqual([expect.objectContaining({ reason: 'left shipping', files: ['ticket is blocked'] })]);
+    expect(r.status).toBe('queue-changed');
+    expect(r.note).toMatch(/dequeued or re-queued during the suite: AL-001/);
+    expect(og('rev-parse', 'main')).toBe(mainBefore);
+    expect(prs).toEqual([]);
+    expect(og('for-each-ref', '--format=%(refname)', 'refs/heads/train')).toBe('');
+    expect(readTrainState(logDir).parked).toBeNull();
+  });
+
+  test('S3: main moving between the check and the merge: the fast-forward is refused, nothing merged, no park', () => {
+    ticket('one');
+    queue([['AL-001', 'feature/one', branch('feature/one', { 'one.txt': '1' }), 'f1']]);
+    ghFail['pr create -R'] = () => {
+      const c = og('commit-tree', og('rev-parse', 'main^{tree}'), '-p', 'main', '-m', 'direct push');
+      og('update-ref', 'refs/heads/main', c);
+    };
+    const r = cycle();
+    expect(r.status).toBe('base-moved');
+    expect(og('log', '--format=%s', '-1', 'main')).toBe('direct push');
+    expect(() => og('show', 'main:one.txt')).toThrow();
+    expect(prs[0].state).toBe('CLOSED');
+    expect(readTrainState(logDir).parked).toBeNull();
+  });
+
+  test('S5: a suite that starts while the runner stack comes up makes the cycle wait; repeated waits log once', () => {
+    ticket('one');
+    queue([['AL-001', 'feature/one', branch('feature/one', { 'one.txt': '1' }), 'f1']]);
+    inject.onUp = () => { psOut = '  88 docker compose -f /w/x.yml exec -T web bundle exec parallel_rspec -n 6 spec\n'; };
+    expect(cycle()).toMatchObject({ status: 'waiting', note: expect.stringMatching(/pid 88\) while the runner stack came up/) });
+    expect(hookRuns()).toBe(0);
+    expect(cycle()).toMatchObject({ status: 'waiting', line: null });
+    expect(cycle()).toMatchObject({ status: 'waiting', line: null });
+    expect(fs.readFileSync(path.join(logDir, 'cycles.log'), 'utf8').split('\n').filter(Boolean)).toHaveLength(1);
+    psOut = '  89 docker compose -f /w/x.yml exec -T web bundle exec parallel_rspec -n 6 spec\n';
+    expect(cycle().line).toMatch(/result=waiting .*\(pid 89\)/);
+  });
+
+  test('S6: a message with no live recipient is an undelivered line, shown by the view', () => {
+    ticket('one');
+    agents = [];
+    queue([['AL-001', 'feature/one', branch('feature/one', { 'one.txt': '1' }), 'f1', 'al-001 lane']]);
+    expect(cycle().status).toBe('green');
+    const log = fs.readFileSync(path.join(logDir, 'cycles.log'), 'utf8');
+    expect(log).toMatch(/ undelivered lane="al-001 lane" \(no live session\) text="AL-001 merged to main/);
+    expect(renderTrainView(trainView({ studioRoot: root, config, repo: 'api' }))).toMatch(/Undelivered messages .*\n {2}.*undelivered lane=/);
+  });
+
+  test('S7: stray untracked files in the runner worktree park a live cycle before any suite', () => {
+    ticket('one');
+    queue([['AL-001', 'feature/one', branch('feature/one', { 'one.txt': '1' }), 'f1']]);
+    fs.writeFileSync(path.join(wt, 'stray_spec_support.rb'), 'x');
+    setMode('dry-run');
+    expect(cycle().note).toMatch(/runner worktree not clean \(a live cycle would park\): stray_spec_support\.rb/);
+    setMode('live');
+    const r = cycle();
+    expect(r.status).toBe('dirty');
+    expect(readTrainState(logDir).parked.reason).toMatch(/stray files: stray_spec_support\.rb/);
+    expect(hookRuns()).toBe(0);
   });
 });

@@ -13,7 +13,8 @@ All notable changes to Bobby are documented here. The format is based on
   branches; the train merges the recorded commit). `bobby conductor ship train <repo>` runs one
   cycle: it merges the queue onto `origin/<base>` in the runner's own worktree (a conflict or a
   duplicate migration version goes back to the lane with the file names), pushes the combined
-  head once so the repo's pre-push hook is the single full suite, then merges through a PR and
+  head once so the repo's pre-push hook is the single full suite, then opens a PR and
+  fast-forwards base to exactly the gated commit (GitHub refuses it if base moved), and
   auto-promotes only when no `hold_paths` changed and every commit on base is a train merge of
   flag-held entries; otherwise the Conductor gets the reasons. A red gate is triaged with
   targeted reruns of the failing files (main alone, each entry alone, combined) and only the
@@ -24,10 +25,23 @@ All notable changes to Bobby are documented here. The format is based on
   `ship_train:` section of `conductor.yml` (every key required; `mode: dry-run | live`). In
   dry-run a cycle merges locally and logs what would ride, and pushes, suites, messages and
   changes nothing. While a repo's train is `live`, `ship claim <repo>` is refused with the
-  enqueue command.
+  enqueue command. Failure handling: the cycle number is saved before the push, so a train
+  branch name never repeats; any exception after the gate (a failed merge call, red triage
+  that cannot prepare its database, a bookkeeping or promote step after the merge) parks the
+  train with a cycle line and a message to the Conductor instead of re-running the suite. A
+  merge git refuses, an unknown commit, or a ticket that left shipping or got blocked goes back
+  to its lane; a dequeue during the suite stops the merge. The promote rule diffs with
+  `--no-renames -z`, so a file moved out of a hold path still holds. The runner lock stores
+  pid + process start time (a reused pid is stale) and takes over a dead holder under a mutex.
+  The suite guard matches only the `docker ... exec` argv shape and re-checks right before the
+  push. A stray untracked file in the runner worktree parks a live cycle. A message with no
+  live recipient is an `undelivered` line in `cycles.log`, shown by `ship queue`.
+  `hold_paths` must be non-empty, and `--held-by <flag>` is refused when the flag name does
+  not appear in the branch's diff.
 - **The ship lock belongs to the lane (BOB-201).** A session of the holder's lane (its name
   without the trailing number, so `rf-1 lane A 6` after `rf-1 lane A 5`) takes over a stale
-  holder on `ship claim` and may `ship release` without `--force`. A live holder still refuses.
+  holder on `ship claim`, and may `ship release` without `--force` only when the holder is no
+  longer live. A live holder still refuses both.
 - **`conductor reap --worktrees` treats scratch folders as clean, and can run on a timer
   (BOB-193).** Changes confined to the folders in the new required key
   `reaper.worktree_scratch_paths` (init writes `coverage/`, `tmp/`, `log/`) no longer keep a

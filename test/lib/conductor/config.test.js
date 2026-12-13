@@ -242,8 +242,8 @@ describe('conductor config: ship_train (BOB-201)', () => {
     expect(() => loadConductorConfig(root)).toThrow(re);
   });
 
-  test('an empty hold_paths list is valid (holds nothing)', () => {
+  test('an empty hold_paths list is refused: it would turn the promote rule off (BOB-201 review S9)', () => {
     writeConductorYml(root, yml({ ...train, hold_paths: [] }));
-    expect(loadConductorConfig(root).ship_train.api.hold_paths).toEqual([]);
+    expect(() => loadConductorConfig(root)).toThrow(/hold_paths" must be a non-empty list/);
   });
 });

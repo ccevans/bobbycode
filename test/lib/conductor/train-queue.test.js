@@ -17,6 +17,7 @@ describe('merge train queue (BOB-201)', () => {
   let agents;
   let branches;
   let ahead;
+  let diffText;
   const run = (cmd, args) => {
     if (cmd === 'claude') return JSON.stringify(agents);
     if (cmd === 'git' && args[2] === 'rev-parse') {
@@ -25,6 +26,7 @@ describe('merge train queue (BOB-201)', () => {
       return `${branches[ref]}\n`;
     }
     if (cmd === 'git' && args[2] === 'rev-list') return `${ahead}\n`;
+    if (cmd === 'git' && args[2] === 'diff') return diffText;
     throw new Error(`unexpected exec ${cmd} ${args.join(' ')}`);
   };
   const ticketsDir = () => path.join(root, '.bobby', 'alpha', 'tickets');
@@ -44,6 +46,7 @@ describe('merge train queue (BOB-201)', () => {
     agents = [bg('aaaa1111', 'rf-1 lane A 3', 'working'), bg('bbbb2222', 'lane b', 'working'), { sessionId: sid('cccc3333'), kind: 'interactive' }];
     branches = { 'feature/one': SHA, 'feature/two': SHA2 };
     ahead = 2;
+    diffText = '+  if Flags.on?(:flag_one)\n';
   });
   afterEach(() => { fs.rmSync(root, { recursive: true, force: true }); });
 
@@ -72,6 +75,7 @@ describe('merge train queue (BOB-201)', () => {
     ['bad branch name', () => ({ branch: '../x' }), /is not a branch name/],
     ['no session', () => ({ session: null }), /CLAUDE_CODE_SESSION_ID is not set/],
     ['unnamed session', () => ({ session: sid('cccc3333') }), /has no name/],
+    ['a --held-by flag the diff never mentions', () => ({ heldBy: 'flag_other' }), /--held-by flag_other: that flag name does not appear in feature\/one's diff/],
   ])('refuses: %s', (_n, over, re) => {
     make('one');
     expect(() => enqueue(over())).toThrow(re);

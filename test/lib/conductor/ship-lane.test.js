@@ -207,8 +207,14 @@ describe('conductor ship lane', () => {
       expect(readShipLane(root, 'api').holder_session_id).toBe(sid('aaaa1111'));
     });
 
-    test('a later session of the holder\'s lane may release without --force', () => {
+    test('a same-lane sibling cannot free a LIVE holder (BOB-201 review S8)', () => {
       agents = [...agents, bg('eeee5555', 'lane a 2', 'working')];
+      expect(() => release('api', 'lane a 2')).toThrow(/held by lane a.*not by lane a 2.*--force/);
+      expect(readShipLane(root, 'api').holder_session_id).toBe(sid('aaaa1111'));
+    });
+
+    test('a later session of the holder\'s lane may release a holder that is no longer live, without --force', () => {
+      agents = [...agents.filter(a => a.id !== 'aaaa1111'), bg('aaaa1111', 'lane a', 'done', { pid: null }), bg('eeee5555', 'lane a 2', 'working')];
       expect(release('api', 'lane a 2').kind).toBe('released');
       expect(readShipLane(root, 'api')).toMatchObject({ holder_session_id: null, released_by: 'lane a 2' });
     });
