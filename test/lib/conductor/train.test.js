@@ -176,6 +176,10 @@ describe('merge train cycle, real git (BOB-201)', () => {
       if (typeof f === 'function') f(args);
       else throw new Error(f);
     }
+    if (cmd === 'git' && args.includes('fetch') && inject.fetchLockFails > 0) {
+      inject.fetchLockFails -= 1;
+      throw new Error("fetch: error: cannot lock ref 'refs/remotes/origin/main': is at aaa but expected bbb");
+    }
     if (cmd === 'git') return realRun('git', args);
     if (cmd === 'claude') return JSON.stringify(agents);
     if (cmd === 'ps') return psOut;
@@ -601,6 +605,30 @@ describe('merge train cycle, real git (BOB-201)', () => {
     expect(prs).toHaveLength(1);
     expect(readTrainState(logDir).parked.reason).toMatch(/cycle 1 merged .* then a bookkeeping step failed/);
     expect(inboxLines().some(m => m.to === sid('cccc3333') && /train parked/.test(m.text))).toBe(true);
+  });
+
+  test('a lane fetching the shared repo at the same moment (cannot lock ref) is retried, not parked (live cycle 4)', () => {
+    ticket('one');
+    queue([['AL-001', 'feature/one', branch('feature/one', { 'one.txt': '1' }), 'f1', 'al-001 lane']]);
+    inject.fetchLockFails = 2;
+    const r = cycle();
+    expect(r.status).toBe('green');
+    expect(r.line).toMatch(/promote=auto\(/);
+    expect(readTrainState(logDir).parked).toBeNull();
+    expect(stage('AL-001')).toBe('done');
+  });
+
+  test('a fetch lock that never clears still parks after the retries', () => {
+    ticket('one');
+    queue([['AL-001', 'feature/one', branch('feature/one', { 'one.txt': '1' }), 'f1', 'al-001 lane']]);
+    const r1 = cycle();
+    expect(r1.status).toBe('green');
+    ticket('two');
+    queue([['AL-002', 'feature/two', branch('feature/two', { 'two.txt': '2' }), 'f2', 'al-002 lane']]);
+    inject.afterMerge = () => { inject.fetchLockFails = 99; };
+    const r = cycle();
+    expect(r.line).toMatch(/promote=held\(post-merge failure\) note="fetch: .*cannot lock ref/);
+    expect(readTrainState(logDir).parked.reason).toMatch(/cannot lock ref/);
   });
 
   test('B3: a promote that throws (bad heroku output) parks with the line written', () => {
