@@ -11,7 +11,7 @@ import { getTarget, TARGETS } from '../lib/targets/index.js';
 import { detectServices, aggregateAreas, aggregateHealthChecks } from '../lib/services.js';
 import { deriveDefaultWorkflow } from '../lib/workflow.js';
 import { runLocalProfileWizard, saveLocalProfile } from './local-init.js';
-import { detectProjectContext, detectGitIdentity } from '../lib/detect.js';
+import { detectProjectContext, detectGitIdentity, mergeStackCommands } from '../lib/detect.js';
 import { mergeRulesContent, isBobbyGenerated } from '../lib/rules-merge.js';
 import { seedDecisionsFile } from '../lib/decisions.js';
 import { ensureGitignoreLines, ticketLogPattern } from '../lib/ticket-logs.js';
@@ -812,11 +812,9 @@ export function registerInit(program) {
           }
         }
 
-        // Merge commands: detected project commands override stack defaults
-        const mergedCommands = { ...stack.commands };
-        if (projectType === 'existing' && Object.keys(detected.commands).length > 0) {
-          Object.assign(mergedCommands, detected.commands);
-        }
+        // Merge commands: detected project commands override stack defaults, and
+        // nonexistent package.json npm scripts from the preset are dropped.
+        const mergedCommands = mergeStackCommands(stack.commands, detected, projectType);
 
         const configBase = {
           project: answers.project,

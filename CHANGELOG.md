@@ -6,6 +6,9 @@ All notable changes to Bobby are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+- **`bobby init` probes `package.json` scripts before emitting stack commands.** When initializing an existing Node.js/Next.js project whose `package.json` lacks a `lint` or `test` script, `bobby init` no longer copies nonexistent `npm run lint` / `npm test` commands from the stack preset into `.bobbyrc.yml` and `CLAUDE.md`; if TypeScript is configured without a `lint` script, `lint` falls back to `npx tsc --noEmit`.
+
 ### Added
 - **Merge train for a repo's ship queue (BOB-201, RF-3682 fix 1).** Lanes run
   `bobby conductor ship enqueue <repo> <branch> --ticket <ID> (--held-by <flag> | --not-held)`
