@@ -468,6 +468,45 @@ dashboard:
     expect(rc).toMatch(/#.*Delete this line/);
   });
 
+  test('init on existing nextjs project without lint or test scripts omits phantom commands', async () => {
+    fs.writeFileSync(path.join(tmpDir, 'package.json'), JSON.stringify({
+      name: 'my-next-app',
+      dependencies: { next: '^14.0.0', react: '^18.0.0' },
+      scripts: { dev: 'next dev', build: 'next build' },
+    }));
+
+    const program = mockProgram();
+    registerInit(program);
+    await program.getAction()({});
+
+    const rc = fs.readFileSync(path.join(tmpDir, '.bobbyrc.yml'), 'utf8');
+    const claudeMd = fs.readFileSync(path.join(tmpDir, 'CLAUDE.md'), 'utf8');
+    expect(rc).toContain('dev: npm run dev');
+    expect(rc).toContain('build: npm run build');
+    expect(rc).not.toContain('npm run lint');
+    expect(rc).not.toContain('npm test');
+    expect(claudeMd).not.toContain('npm run lint');
+    expect(claudeMd).not.toContain('npm test');
+  });
+
+  test('init on existing TypeScript nextjs project without lint script falls back to npx tsc --noEmit', async () => {
+    fs.writeFileSync(path.join(tmpDir, 'package.json'), JSON.stringify({
+      name: 'my-ts-next-app',
+      dependencies: { next: '^14.0.0' },
+      devDependencies: { typescript: '^5.0.0' },
+      scripts: { dev: 'next dev', build: 'next build' },
+    }));
+
+    const program = mockProgram();
+    registerInit(program);
+    await program.getAction()({});
+
+    const rc = fs.readFileSync(path.join(tmpDir, '.bobbyrc.yml'), 'utf8');
+    const claudeMd = fs.readFileSync(path.join(tmpDir, 'CLAUDE.md'), 'utf8');
+    expect(rc).toContain('lint: npx tsc --noEmit');
+    expect(claudeMd).toContain('npx tsc --noEmit');
+  });
+
   test('BOB-090: init on a stack with health checks does not write default_workflow', async () => {
     let promptCall = 0;
     promptSpy = jest.spyOn(inquirer, 'prompt').mockImplementation(async () => {

@@ -2,7 +2,7 @@ import { jest } from '@jest/globals';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import { detectProjectContext } from '../../lib/detect.js';
+import { detectProjectContext, mergeStackCommands } from '../../lib/detect.js';
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'bobby-detect-'));
@@ -85,5 +85,66 @@ describe('detectProjectContext', () => {
     fs.writeFileSync(path.join(dir, 'backend', 'requirements.txt'), 'flask\n');
     const ctx = detectProjectContext(dir);
     expect(ctx.stack).toBe('polyglot');
+  });
+
+  test('falls back to npx tsc --noEmit for lint when TypeScript is present without a lint script', () => {
+    dir = tmpDir();
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+      name: 'ts-app',
+      dependencies: { next: '^14.0.0' },
+      devDependencies: { typescript: '^5.0.0' },
+      scripts: { dev: 'next dev', build: 'next build' },
+    }));
+    const ctx = detectProjectContext(dir);
+    expect(ctx.commands.lint).toBe('npx tsc --noEmit');
+  });
+
+  test('falls back to npx tsc --noEmit when tsconfig.json exists without a lint script', () => {
+    dir = tmpDir();
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+      name: 'ts-app',
+      scripts: { dev: 'next dev' },
+    }));
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), '{}');
+    const ctx = detectProjectContext(dir);
+    expect(ctx.commands.lint).toBe('npx tsc --noEmit');
+  });
+
+  test('prefers package.json lint script over tsc fallback', () => {
+    dir = tmpDir();
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+      name: 'ts-app',
+      devDependencies: { typescript: '^5.0.0' },
+      scripts: { lint: 'eslint .' },
+    }));
+    const ctx = detectProjectContext(dir);
+    expect(ctx.commands.lint).toBe('npm run lint');
+  });
+});
+
+describe('mergeStackCommands', () => {
+  test('drops nonexistent npm script commands from stack preset for existing projects', () => {
+    const stackCommands = {
+      dev: 'npm run dev',
+      test: 'npm test',
+      test_impacted: 'npm test -- {files}',
+      lint: 'npm run lint',
+      build: 'npm run build',
+    };
+    const detected = {
+      hasPackageJson: true,
+      pkgScripts: { dev: 'next dev', build: 'next build' },
+      commands: { dev: 'npm run dev', build: 'npm run build' },
+    };
+    expect(mergeStackCommands(stackCommands, detected, 'existing')).toEqual({
+      dev: 'npm run dev',
+      build: 'npm run build',
+    });
+  });
+
+  test('preserves stack defaults for new projects without package.json', () => {
+    const stackCommands = { dev: 'npm run dev', lint: 'npm run lint' };
+    const detected = { hasPackageJson: false, pkgScripts: null, commands: {} };
+    expect(mergeStackCommands(stackCommands, detected, 'new')).toEqual(stackCommands);
   });
 });
